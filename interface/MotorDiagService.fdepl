@@ -1,0 +1,62 @@
+import "platform:/plugin/org.genivi.commonapi.someip/deployment/CommonAPI-4-SOMEIP_deployment_spec.fdepl"
+import "MotorDiagService.fidl"
+
+// SOME/IP identity and transport. Android/docs/10 section 2 left these to be
+// assigned and recorded; this file is where they are recorded, and section 7
+// requires both sides' vsomeip.json to be generated from one source of them
+// rather than maintained twice.
+//
+//   Service ID   0x1241   -- next after MotorDataService's 0x1240, which is the
+//                            AI pipeline between the two guests and unrelated
+//   Instance ID  0x0001
+//   Version      1.0
+define org.genivi.commonapi.someip.deployment for interface commonapi.MotorDiagService {
+    SomeIpServiceID = 0x1241
+
+    // UDP, and small. 16 bytes of classification once a second does not want a
+    // connection, and losing one is harmless -- the next arrives in a second and
+    // the head unit only calls it stale after three.
+    broadcast faultSummary {
+        SomeIpEventID = 0x8001
+        SomeIpEventGroups = { 0x0001 }
+        SomeIpReliable = false
+    }
+
+    // Getter only -- the .fidl declares it noSubscriptions, so there is no
+    // notifier and no eventgroup to declare here.
+    attribute bootEpochMs {
+        SomeIpGetterID = 0x0003
+        SomeIpAttributeReliable = true
+    }
+
+    // TCP, and not negotiable. A capture is ~9.6MB; over UDP that is thousands
+    // of segments with no retransmission, and a single lost datagram corrupts a
+    // channel silently -- the plot would show a discontinuity that reads as a
+    // fault (section 5.1).
+    method requestCapture {
+        SomeIpMethodID = 0x0002
+        SomeIpReliable = true
+    }
+}
+
+define org.genivi.commonapi.someip.deployment for provider as Service {
+    instance commonapi.MotorDiagService {
+        InstanceId = "commonapi.MotorDiagService"
+
+        SomeIpInstanceID = 0x0001
+
+        // The QNX guest's address on the host-routed network. Note this is NOT
+        // the 10.0.2.x guest_to_guest wire the AI pipeline uses -- that link has
+        // no host on it and the head unit is not on it either.
+        //
+        // Reaching this address from the head unit needs a path that does not
+        // exist yet: the host NATs 10.0.0.0/24 outbound only, with no rdr rules,
+        // and SOME/IP-SD is multicast and does not cross a routed boundary.
+        // Either vp0 joins bridge0 so the guest is on the LAN directly, or the
+        // host gains rdr rules and both sides drop SD for static unicast
+        // configuration. Whichever is chosen, this address changes with it.
+        SomeIpUnicastAddress = "10.0.0.2"
+        SomeIpReliableUnicastPort = 30510
+        SomeIpUnreliableUnicastPort = 31010
+    }
+}

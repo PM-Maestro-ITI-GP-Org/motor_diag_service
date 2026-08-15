@@ -1,0 +1,128 @@
+package commonapi
+
+// The diagnostics contract between the QNX guest and the AAOS head unit.
+//
+// Normative. Android/docs/10-motor-service-someip.md section 8 asks for this
+// file and says what to do when the two disagree: "Where CommonAPI's generated
+// types differ from the byte layouts above, the IDL wins and this document is
+// updated." So the offset tables in that document are informative and this is
+// the contract; the *behavioural* requirements there -- section 3.4 on severity
+// damping and section 5.4 on payload validity -- are not encoding and survive
+// unchanged.
+//
+// The shape is two things, and the split is the point (section 1): a classification
+// published continuously, and the measured signals fetched only when asked for.
+// The raw signals are 12 channels at 20kHz, about 1MB/s, which is why they are
+// never streamed and why no measurement appears in the periodic event.
+interface MotorDiagService {
+    version { major 1 minor 0 }
+
+    // ---- the 1Hz event -----------------------------------------------------
+
+    enumeration FaultType {
+        NORMAL      = 0     // the classifier ran and found nothing
+        ELECTRICAL  = 1     // head unit emphasises currentImbalancePercent
+        MECHANICAL  = 2     // ... vibrationRmsG
+        SENSOR      = 3     // ... speedTrackingErrorPercent
+    }
+
+    // Passed straight through to the driver with no hysteresis on the far side,
+    // deliberately -- a second opinion applied downstream would mean the car
+    // showing one severity while this reported another. Damping is this side's
+    // job: escalate immediately, de-escalate only after the lower severity has
+    // held (section 3.4).
+    enumeration Severity {
+        NONE      = 0
+        ADVISORY  = 1
+        URGENT    = 2
+    }
+
+    struct FaultSummary {
+        FaultType faultType
+        Severity  severity
+
+        // Remaining useful life. Two validity flags rather than sentinel
+        // values, because the head unit draws a bar from percent and hides it
+        // when absent -- and a NaN or a -1 would be drawn as a real reading.
+        Boolean   rulValid
+        Boolean   rulPercentValid
+        Float     rulHours          // ignored unless rulValid
+        Float     rulPercent        // 0..100, ignored unless rulPercentValid
+
+        // Milliseconds. Monotonic since boot on the QNX guest -- there is no
+        // synchronised clock on this board, so the head unit converts against
+        // bootEpochMs below rather than treating this as an absolute time.
+        UInt64    timestampMs
+    }
+
+    // Broadcast at 1Hz +/- 100ms, continuously, whether or not anything changed
+    // -- the head unit's staleness machinery counts on it arriving regularly
+    // (stale at 3s, offline at 15s).
+    //
+    // Publication STOPS when the pipeline is unhealthy or the classifier has
+    // not run. That is the contract, not an oversight: absence is representable
+    // on the far side and a fabricated "OK" is not, so silence is the correct
+    // way to say "I do not know" (sections 3.1, 3.4).
+    broadcast faultSummary {
+        out {
+            FaultSummary summary
+        }
+    }
+
+    // Wall-clock epoch, in milliseconds, that FaultSummary.timestampMs and
+    // CaptureReply.capturedAtMs are offsets from. Section 3.5 requires one of a
+    // boot epoch or synchronised UTC; this board has no RTC and no NTP at boot,
+    // so the boot epoch is what is offered and it is only as good as the guest's
+    // clock at startup. Zero means "not known" -- fall back to receive time and
+    // treat the staleness badge as approximate.
+    // noSubscriptions, and the generator insists on the choice being explicit:
+    // a CommonAPI attribute is subscribable unless told otherwise, and this one
+    // is written once at startup and never again. A notifier for a value that
+    // cannot change is an event ID spent on nothing.
+    attribute UInt64 bootEpochMs readonly noSubscriptions
+
+    // ---- the on-demand capture --------------------------------------------
+
+    enumeration CaptureStatus {
+        OK                  = 0
+        BUSY                = 1     // one already in flight; never queued
+        ACQUISITION_FAILED  = 2
+        NOT_READY           = 3     // buffer has not filled since startup
+        UNSUPPORTED_DURATION = 4
+    }
+
+    // 12 channels, fixed order, matching the head unit's expectations exactly:
+    //
+    //   0      Speed_volt_cmd            <- shm current[7]
+    //   1..3   Current_0..2              <- shm current[0..2]
+    //   4..6   Volt_0..2                 <- shm current[3..5]
+    //   7      DC_bus_volt               <- shm current[6]
+    //   8..10  vib_x, vib_y, vib_z       <- shm vib_*
+    //   11     rpm                       <- shm rpm
+    //
+    // CHANNEL-MAJOR: all of channel 0, then all of channel 1. Not interleaved.
+    // The receiver fills one FloatArray per channel, and interleaved data would
+    // force a transpose of 2.4 million floats on the critical path of a
+    // user-visible request.
+    method requestCapture {
+        in {
+            // Clamped to what this side supports; what was actually captured is
+            // reported back in sampleCount and sampleRateHz rather than assumed.
+            Float requestedDurationSec
+        }
+        out {
+            CaptureStatus status
+            UInt16        channelCount    // 12
+            UInt32        sampleCount     // per channel, identical for all 12
+            Float         sampleRateHz    // the rate actually used
+            UInt64        capturedAtMs
+
+            // channelCount * sampleCount floats, channel-major, in SI units --
+            // amps, volts, g, rev/min -- already scaled. Never raw ADC counts,
+            // and never NaN or infinity: a NaN silently destroys the min/max
+            // decimation the plot depends on, so an unavailable channel fails
+            // the request instead (section 5.4).
+            Float[]       samples
+        }
+    }
+}
