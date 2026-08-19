@@ -534,6 +534,18 @@ int main(int argc, char **argv)
         fprintf(stderr, "[diag] multicast join %s failed: %s (discovery will not work)\n",
                 DIAG_SD_MULTICAST, strerror(errno));
 
+    /* IP_ADD_MEMBERSHIP above only pins the RECEIVE side to this interface.
+     * Sends still follow the routing table's idea of how to reach a multicast
+     * address, which on this guest is the default route -- vtnet0, the NAT'd
+     * link to the internet, not vtnet2 where the head unit is. Every
+     * OFFER_SERVICE this service sends would leave on the wrong wire and the
+     * head unit would sit on "Connecting" forever, having never heard one. */
+    struct in_addr mcast_if;
+    mcast_if.s_addr = htonl(g_local_ip);
+    if (setsockopt(sd_fd, IPPROTO_IP, IP_MULTICAST_IF, &mcast_if, sizeof mcast_if) < 0)
+        fprintf(stderr, "[diag] multicast egress pin to %s failed: %s (offers may leave "
+                "on the wrong interface)\n", local, strerror(errno));
+
     const int tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
     { int on = 1; setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on); }
     struct sockaddr_in ta; memset(&ta, 0, sizeof ta);
