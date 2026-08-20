@@ -120,24 +120,43 @@ static int attach_shm(void)
         return -1;
     }
 
-    /* Optional. The AI pipeline can be down while the signals are fine, and a
-     * capture is still worth serving -- so this is a warning, and the fault
-     * event simply is not published until a verdict exists. */
-    fd = shm_open(AI_RESULT_SHM_NAME, O_RDONLY, 0);
-    if (fd == -1) {
-        fprintf(stderr, "[diag] no %s yet -- no fault events until motor_ai_client publishes\n",
-                AI_RESULT_SHM_NAME);
-        return 0;
-    }
-    g_ai = mmap(NULL, sizeof(ai_region_t), PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (g_ai == MAP_FAILED) { g_ai = NULL; return 0; }
-    if (g_ai->magic != AI_RESULT_SHM_MAGIC) {
-        fprintf(stderr, "[diag] %s magic 0x%08x is not 0x%08x -- ignoring it\n",
-                AI_RESULT_SHM_NAME, g_ai->magic, AI_RESULT_SHM_MAGIC);
-        g_ai = NULL;
-    }
+    /* /motor_ai_result is attached lazily instead, from attach_ai_shm() below --
+     * see its comment for why trying exactly once here is what left every fault
+     * event silently unpublished after a fresh boot. */
     return 0;
+}
+
+/* Attached on first use, and retried on every publish attempt (the 1 Hz path
+ * in main()) until it succeeds -- this used to be the AI half of attach_shm(),
+ * tried exactly ONCE at startup. start-guest1.sh starts motor_ai_client
+ * immediately after motor_diag_service, with no wait between them, so a boot
+ * that reaches this attach first (the common case: motor_ai_client's own
+ * startup — loading models, opening its SOME/IP client — takes longer) found
+ * no /motor_ai_result yet, logged the one warning below, and left g_ai null
+ * for the rest of the process's life. build_fault_event() then silently
+ * returned 0 forever: no fault event ever published, no matter how many good
+ * verdicts motor_ai_client went on to write -- indistinguishable from the
+ * pipeline actually being down, which is what made this hard to find.
+ * Mirrors read_override()'s lazy attach, for the same reason. */
+static void attach_ai_shm(void)
+{
+    if (g_ai) return;
+
+    const int fd = shm_open(AI_RESULT_SHM_NAME, O_RDONLY, 0);
+    if (fd == -1) return;
+    const void *m = mmap(NULL, sizeof(ai_region_t), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return;
+
+    const ai_region_t *region = (const ai_region_t *)m;
+    if (region->magic != AI_RESULT_SHM_MAGIC) {
+        fprintf(stderr, "[diag] %s magic 0x%08x is not 0x%08x -- ignoring it\n",
+                AI_RESULT_SHM_NAME, region->magic, AI_RESULT_SHM_MAGIC);
+        munmap((void *)m, sizeof(ai_region_t));
+        return;
+    }
+    g_ai = region;
+    fprintf(stderr, "[diag] %s attached\n", AI_RESULT_SHM_NAME);
 }
 
 /* Drain /motor_ctrl into our own window, forever. The producer's ring holds
@@ -306,6 +325,7 @@ static int build_fault_event(diag_fault_event_t *e)
         return map_snapshot(&inj, e);
     }
 
+    attach_ai_shm();
     if (!g_ai) return 0;
 
     /* Seqlock read, written as a for-loop rather than a do/while: `continue`
@@ -370,6 +390,50 @@ static int map_snapshot(const ai_snapshot_t *snap, diag_fault_event_t *e)
 }
 
 /* --------------------------------------------------------------- capture */
+/* motor_row_t carries raw ADC/tach counts on the wire (motor_wire.h: "Raw
+ * counts on the wire; scaling to engineering units is applied downstream
+ * from the config constants") -- but until now nothing downstream ever did
+ * that: fill_channels() forwarded raw counts straight into the SOME/IP
+ * capture reply, in direct violation of MotorDiagService.fidl's
+ * requestCapture contract ("already scaled -- amps, volts, g, rev/min --
+ * ... Never raw ADC counts"). That is what pins the head unit's plot at the
+ * edge of its display range: it is drawing genuine raw ADC counts on axes
+ * sized for calibrated physical units.
+ *
+ * The real scale/offset constants live in motor-data-producer/config.json's
+ * `pi.scaling` block. This service has no access to that at runtime: the
+ * /motor_ctrl shared-memory contract in motor_shm.h carries motor_row_t's
+ * raw counts and nothing else -- no calibration fields ride along with it.
+ * Mirrored here as named constants rather than growing that cross-repo
+ * shared-memory contract for three float pairs. Whoever calibrates the
+ * sensors against a known reference needs to update BOTH copies:
+ * config.json (which still governs the producer's own local Qt display) and
+ * the constants below.
+ *
+ * All three pairs are identity today, same as config.json -- nobody has run
+ * a real calibration yet. Applying them here is still the correct fix: it
+ * closes the missing multiply-add so the wire contract is honoured, and the
+ * moment real constants replace these, the plot corrects itself with no
+ * further app-side change. Until then the plot stays exactly as pegged as
+ * it is now -- this fixes the missing step, not the missing measurement.
+ *
+ * One scale/offset pair per PHYSICAL QUANTITY, not per ADC channel: config.json
+ * defines current_scale/current_offset for the whole 8-entry current[] scan
+ * (which is Speed_volt_cmd, three phase currents, three phase voltages and
+ * the DC bus -- current, voltage AND a command voltage sharing one constant).
+ * That is what the config schema offers today; a real calibration will very
+ * likely need config.json to grow separate constants per quantity, since a
+ * current sensor and a voltage divider do not share one raw-count-to-SI
+ * slope. Flagged here rather than solved here -- that is a config.json
+ * schema change on the producer side, not this file's to decide alone.
+ */
+#define CAL_CURRENT_SCALE   1.0f
+#define CAL_CURRENT_OFFSET  0.0f
+#define CAL_VIB_SCALE       1.0f
+#define CAL_VIB_OFFSET      0.0f
+#define CAL_RPM_SCALE       1.0f
+#define CAL_RPM_OFFSET      0.0f
+
 /* Channel order is fixed by docs/10 5.3 and is NOT the shm order:
  *   0 Speed_volt_cmd = current[7],  1..3 Current_0..2 = current[0..2],
  *   4..6 Volt_0..2   = current[3..5], 7 DC_bus_volt   = current[6],
@@ -382,15 +446,16 @@ static void fill_channels(const motor_row_t *rows, uint32_t n, float *out)
     for (int ch = 0; ch < 8; ++ch) {
         float *dst = out + (size_t)ch * n;
         const int src = cur_idx[ch];
-        for (uint32_t i = 0; i < n; ++i) dst[i] = (float)rows[i].current[src];
+        for (uint32_t i = 0; i < n; ++i)
+            dst[i] = (float)rows[i].current[src] * CAL_CURRENT_SCALE + CAL_CURRENT_OFFSET;
     }
     float *vx = out + (size_t)8 * n, *vy = out + (size_t)9 * n;
     float *vz = out + (size_t)10 * n, *rp = out + (size_t)11 * n;
     for (uint32_t i = 0; i < n; ++i) {
-        vx[i] = (float)rows[i].vib_x;
-        vy[i] = (float)rows[i].vib_y;
-        vz[i] = (float)rows[i].vib_z;
-        rp[i] = (float)rows[i].rpm;
+        vx[i] = (float)rows[i].vib_x * CAL_VIB_SCALE + CAL_VIB_OFFSET;
+        vy[i] = (float)rows[i].vib_y * CAL_VIB_SCALE + CAL_VIB_OFFSET;
+        vz[i] = (float)rows[i].vib_z * CAL_VIB_SCALE + CAL_VIB_OFFSET;
+        rp[i] = (float)rows[i].rpm   * CAL_RPM_SCALE + CAL_RPM_OFFSET;
     }
 }
 
