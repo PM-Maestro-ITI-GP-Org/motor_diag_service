@@ -69,6 +69,9 @@ typedef struct {
 
 #define AI_RESULT_SHM_MAGIC 0x41495200u
 
+/* Average length of a month, in hours: 365.25 * 24 / 12. */
+#define HOURS_PER_MONTH 730.5f
+
 /* ------------------------------------------------------------------ state */
 static volatile sig_atomic_t g_running = 1;
 static void on_signal(int s) { (void)s; g_running = 0; }
@@ -228,16 +231,48 @@ static uint8_t map_fault_type(const char *fault_class)
     return 0;
 }
 
-/* Pull the first number out of whatever the RUL model wrote, so "RUL: 1234 h"
- * and "1234.5" both work. Returns -1 when there is no number to find. */
-static float parse_first_float(const char *s)
+/* Pull the RUL figure out of whatever the model wrote, in hours -- the unit
+ * the wire field is named for. The observed phrasing is
+ * "healthy, health 1.00, RUL 4.00 months (provisional)": grabbing the first
+ * number anywhere in the sentence (the previous version of this function)
+ * finds the health SCORE, not the estimate, and every window then reported
+ * "1.00" regardless of what the model actually predicted -- indistinguishable
+ * from a constant, which is exactly what it looked like on the head unit.
+ *
+ * Anchored on "RUL" and falls back to the first number in the whole string
+ * only when that marker is absent, so an unfamiliar phrasing still surfaces
+ * something rather than nothing. Returns -1 when there is no number at all.
+ */
+static float parse_rul_hours(const char *s)
 {
+    const char *scan = s;
     for (const char *p = s; *p; ++p) {
-        if ((*p >= '0' && *p <= '9') || (*p == '.' && p[1] >= '0' && p[1] <= '9')) {
-            return strtof(p, NULL);
+        if ((p[0] | 32) == 'r' && (p[1] | 32) == 'u' && (p[2] | 32) == 'l') {
+            scan = p + 3;
+            break;
         }
     }
-    return -1.0f;
+
+    const char *digits = NULL;
+    for (const char *p = scan; *p; ++p) {
+        if ((*p >= '0' && *p <= '9') || (*p == '.' && p[1] >= '0' && p[1] <= '9')) {
+            digits = p;
+            break;
+        }
+    }
+    if (!digits) return -1.0f;
+
+    char *after = NULL;
+    const float value = strtof(digits, &after);
+
+    /* Units: every phrasing seen so far says "months". Hours and days are
+     * handled too in case that changes; anything else -- including no unit
+     * word within a few characters of the number -- is taken as already
+     * being hours, which is what the wire field assumes when the model
+     * states a bare number. */
+    if (ci_contains(after, "month")) return value * HOURS_PER_MONTH;
+    if (ci_contains(after, "day"))   return value * 24.0f;
+    return value;
 }
 
 /* False when there is no verdict to publish, which is a real answer: docs/10
@@ -378,7 +413,7 @@ static int map_snapshot(const ai_snapshot_t *snap, diag_fault_event_t *e)
                        ci_contains(s.anomaly, "critical")) ? 2 : 1;
     }
 
-    const float hours = parse_first_float(s.pred_maint);
+    const float hours = parse_rul_hours(s.pred_maint);
     if (hours >= 0.0f) {
         e->rul_hours = hours;
         e->flags |= DIAG_FLAG_RUL_VALID;
@@ -442,7 +477,17 @@ static int map_snapshot(const ai_snapshot_t *snap, diag_fault_event_t *e)
  * transposing 2.4 million floats on a user-visible path. */
 static void fill_channels(const motor_row_t *rows, uint32_t n, float *out)
 {
-    static const int cur_idx[8] = { 7, 0, 1, 2, 3, 4, 5, 6 };
+    /* Was { 7, 0, 1, 2, 3, 4, 5, 6 } -- current[7]=speed cmd, current[3..5]=
+     * phase volts, current[6]=DC bus -- attributed to MotorDataService.fidl.
+     * qt-cluster's own bench capture (728,800 rows) disagrees and settles it
+     * from the raw signals themselves: speed cmd is current[3] (a slow
+     * analogue level, 1.1-4.2 V), the phase voltages are current[4..6] (raw
+     * PWM, pinned near 0 or the rail), and the DC bus is current[7] (steady,
+     * ~48 V worth of counts) -- everything one slot later than this array
+     * assumed. Sending the old mapping means every "DC bus" reading on the
+     * head unit was actually a phase voltage, and "Speed cmd" was the real
+     * DC bus. */
+    static const int cur_idx[8] = { 3, 0, 1, 2, 4, 5, 6, 7 };
     for (int ch = 0; ch < 8; ++ch) {
         float *dst = out + (size_t)ch * n;
         const int src = cur_idx[ch];
