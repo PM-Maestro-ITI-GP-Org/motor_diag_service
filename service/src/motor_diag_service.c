@@ -36,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,6 +79,11 @@ static void on_signal(int s) { (void)s; g_running = 0; }
 
 static const shm_region_t *g_motor;      /* /motor_ctrl, read-only  */
 static const ai_region_t  *g_ai;         /* /motor_ai_result        */
+static ino_t g_ai_ino;                   /* inode of the mapped region, so a
+                                           * motor_ai_client restart (which
+                                           * recreates the object) is detected
+                                           * instead of read forever from an
+                                           * orphaned mapping */
 
 /* fault_tester's injection region. Optional: absent means no override, which
  * is the normal case and not an error. Checked before the AI's verdict so an
@@ -129,9 +135,9 @@ static int attach_shm(void)
     return 0;
 }
 
-/* Attached on first use, and retried on every publish attempt (the 1 Hz path
- * in main()) until it succeeds -- this used to be the AI half of attach_shm(),
- * tried exactly ONCE at startup. start-guest1.sh starts motor_ai_client
+/* Attached on first use, and re-validated on every publish attempt (the 1 Hz
+ * path in main()) -- this used to be the AI half of attach_shm(), tried
+ * exactly ONCE at startup. start-guest1.sh starts motor_ai_client
  * immediately after motor_diag_service, with no wait between them, so a boot
  * that reaches this attach first (the common case: motor_ai_client's own
  * startup — loading models, opening its SOME/IP client — takes longer) found
@@ -140,13 +146,33 @@ static int attach_shm(void)
  * returned 0 forever: no fault event ever published, no matter how many good
  * verdicts motor_ai_client went on to write -- indistinguishable from the
  * pipeline actually being down, which is what made this hard to find.
- * Mirrors read_override()'s lazy attach, for the same reason. */
+ * Mirrors read_override()'s lazy attach, for the same reason.
+ *
+ * That fix made the FIRST attach robust; it left a second copy of the same
+ * bug for every attach after the first. Once g_ai was non-null this used to
+ * `return` unconditionally, caching the mapping forever. shm_unlink() +
+ * shm_open(O_CREAT) in ai_result_writer_open() means a motor_ai_client
+ * restart (crash, redeploy, the QNX guest coming up before the Linux guest
+ * that hosts the actual AI server) creates a *new* shm object under the same
+ * name -- this process's old mapping still resolves (POSIX keeps a mapped
+ * region alive after unlink) but is now permanently frozen at whatever it
+ * last held, disconnected from every future write. Comparing the inode on
+ * each attempt catches that recreation and re-maps onto the live object,
+ * the same way the fix above caught the first-attach race. The extra
+ * shm_open+fstat+close is one syscall trio at 1 Hz -- free. */
 static void attach_ai_shm(void)
 {
-    if (g_ai) return;
-
     const int fd = shm_open(AI_RESULT_SHM_NAME, O_RDONLY, 0);
-    if (fd == -1) return;
+    if (fd == -1) return;   /* nothing to attach to yet; keep any mapping we already have */
+
+    struct stat st;
+    if (fstat(fd, &st) == -1) { close(fd); return; }
+
+    if (g_ai && st.st_ino == g_ai_ino) {
+        close(fd);   /* same object already mapped */
+        return;
+    }
+
     const void *m = mmap(NULL, sizeof(ai_region_t), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return;
@@ -158,8 +184,16 @@ static void attach_ai_shm(void)
         munmap((void *)m, sizeof(ai_region_t));
         return;
     }
+
+    if (g_ai) {
+        fprintf(stderr, "[diag] %s was recreated (motor_ai_client restarted) -- "
+                        "re-attaching to the new region\n", AI_RESULT_SHM_NAME);
+        munmap((void *)g_ai, sizeof(ai_region_t));
+    } else {
+        fprintf(stderr, "[diag] %s attached\n", AI_RESULT_SHM_NAME);
+    }
     g_ai = region;
-    fprintf(stderr, "[diag] %s attached\n", AI_RESULT_SHM_NAME);
+    g_ai_ino = st.st_ino;
 }
 
 /* Drain /motor_ctrl into our own window, forever. The producer's ring holds
