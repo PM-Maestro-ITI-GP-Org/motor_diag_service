@@ -78,6 +78,16 @@ static volatile sig_atomic_t g_running = 1;
 static void on_signal(int s) { (void)s; g_running = 0; }
 
 static const shm_region_t *g_motor;      /* /motor_ctrl, read-only  */
+static ino_t g_motor_ino;                /* inode of the mapped region, so a
+                                           * motor_data_producer restart (its
+                                           * shutdown path shm_unlink()s
+                                           * MOTOR_SHM_NAME, and startup
+                                           * shm_open(O_CREAT)s it fresh)
+                                           * is detected instead of drained
+                                           * forever from an orphaned mapping
+                                           * frozen at its last value -- the
+                                           * same bug g_ai_ino below was
+                                           * fixed for, on a different feed */
 static const ai_region_t  *g_ai;         /* /motor_ai_result        */
 static ino_t g_ai_ino;                   /* inode of the mapped region, so a
                                            * motor_ai_client restart (which
@@ -120,6 +130,8 @@ static int attach_shm(void)
 {
     int fd = shm_open(MOTOR_SHM_NAME, O_RDONLY, 0);
     if (fd == -1) { perror("shm_open /motor_ctrl"); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) == -1) { perror("fstat /motor_ctrl"); close(fd); return -1; }
     g_motor = mmap(NULL, sizeof(shm_region_t), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (g_motor == MAP_FAILED) { perror("mmap /motor_ctrl"); return -1; }
@@ -128,6 +140,7 @@ static int attach_shm(void)
                         "is motor_data_producer built from the same motor_wire.h?\n");
         return -1;
     }
+    g_motor_ino = st.st_ino;
 
     /* /motor_ai_result is attached lazily instead, from attach_ai_shm() below --
      * see its comment for why trying exactly once here is what left every fault
@@ -196,6 +209,47 @@ static void attach_ai_shm(void)
     g_ai_ino = st.st_ino;
 }
 
+/* Re-checks /motor_ctrl's inode and re-maps if motor_data_producer was
+ * restarted -- its shutdown path shm_unlink()s MOTOR_SHM_NAME and its
+ * startup shm_open(O_CREAT)s a new object under the same name, which orphans
+ * whatever this process still has mapped (POSIX keeps a mapping valid after
+ * unlink) at whatever it last held. Mirrors attach_ai_shm() above; called
+ * from drain_thread() below rather than from the 1 Hz publish path because
+ * /motor_ctrl is drained on its own thread. Returns 1 if a new region was
+ * mapped -- the caller must then re-derive anything held over from the old
+ * g_motor, in particular drain_thread's ring pointer and read cursor -- 0
+ * otherwise (including "producer not up right now": keep draining the old
+ * mapping rather than stall waiting for it to come back). */
+static int recheck_motor_shm(void)
+{
+    const int fd = shm_open(MOTOR_SHM_NAME, O_RDONLY, 0);
+    if (fd == -1) return 0;
+
+    struct stat st;
+    if (fstat(fd, &st) == -1) { close(fd); return 0; }
+
+    if (st.st_ino == g_motor_ino) {
+        close(fd);   /* same object already mapped */
+        return 0;
+    }
+
+    const void *m = mmap(NULL, sizeof(shm_region_t), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return 0;
+
+    if (!motor_shm_region_valid((const shm_region_t *)m)) {
+        munmap((void *)m, sizeof(shm_region_t));
+        return 0;
+    }
+
+    fprintf(stderr, "[diag] %s was recreated (motor_data_producer restarted) -- "
+                    "re-attaching to the new region\n", MOTOR_SHM_NAME);
+    munmap((void *)g_motor, sizeof(shm_region_t));
+    g_motor = (const shm_region_t *)m;
+    g_motor_ino = st.st_ino;
+    return 1;
+}
+
 /* Drain /motor_ctrl into our own window, forever. The producer's ring holds
  * ~160 ms; a capture needs 10 s, so this has to keep up or the window has
  * holes. Polled rather than blocking: there is no notification on that ring by
@@ -207,8 +261,22 @@ static void *drain_thread(void *arg)
     uint64_t read_pos = motor_ring_write_pos(ring);
     static shm_block_t scratch;
     uint64_t lapped = 0;
+    time_t last_recheck = 0;
 
     while (g_running) {
+        const time_t now = time(NULL);
+        if (now != last_recheck) {
+            last_recheck = now;
+            if (recheck_motor_shm()) {
+                /* A fresh object: our cursor and depth are meaningless
+                 * against it. Re-derive both and start draining from
+                 * wherever the new producer is now, same as at startup. */
+                ring = &g_motor->ring;
+                read_pos = motor_ring_write_pos(ring);
+                lapped = 0;
+            }
+        }
+
         const uint64_t wp = motor_ring_write_pos(ring);
         if (wp - read_pos > ring->depth) {
             lapped += (wp - read_pos) - ring->depth;
